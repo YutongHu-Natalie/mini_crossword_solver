@@ -33,7 +33,8 @@ def fake_crossword_llm(miss_rate: float = 0.2, n_distract: int = 3, seed: int = 
             words = ([gold] if gold and fits(gold, pat) else []) + [w for w in pool if fits(w, pat)][:2]
             return ["\n".join(f"{w} {rnd.randint(20, 90)}" for w in words)] * n
         lines = []                                          # first call: all 10 clues
-        for slot, clue in re.findall(r"^([hv][1-5])\. (.*)$", prompt, flags=re.M):
+        clue_part = prompt.split("Clues:", 1)[-1]          # skip the format examples
+        for slot, clue in re.findall(r"^([hv][1-5])\. (.*)$", clue_part, flags=re.M):
             gold = clue_to_answer.get(clue)
             if gold and rnd.random() >= miss_rate:
                 lines.append(f"{slot}. {gold} {rnd.randint(30, 95)}")

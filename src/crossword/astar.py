@@ -41,11 +41,16 @@ from .metrics import score_board
 CELLS = {**{f"h{i+1}": [i * 5 + j for j in range(5)] for i in range(5)},
          **{f"v{j+1}": [i * 5 + j for i in range(5)] for j in range(5)}}
 
+# Asks for EXACTLY k answers per clue. "Up to k" made Qwen3-8B give ~1 answer for under
+# half the clues (5-8 candidates instead of 50), which starves the search.
 CANDIDATE_PROMPT = """You are solving a 5x5 mini crossword. Every answer is exactly 5 letters.
-For each clue below, list up to {k} possible 5-letter answers, each with your confidence (0-100) that it is correct.
-Use one line per answer, in exactly this format:
+For EACH of the 10 clues below, give {k} different possible 5-letter answers, best first, each with your confidence (0-100) that it is correct.
+Always give {k} answers for every clue, even when unsure: low-confidence guesses are useful.
+Put one answer per line, in exactly this format (example: three answers for clue h1):
 h1. APPLE 80
-List answers for every clue (h1-h5 across, v1-v5 down). Output only the lines.
+h1. AMPLE 15
+h1. MAPLE 5
+Cover all clues h1, h2, h3, h4, h5, v1, v2, v3, v4, v5: {k} lines each, {n_lines} lines in total. Output only these lines.
 
 Clues:
 {clues}
@@ -59,17 +64,32 @@ APPLE 80
 Output only the lines.
 """
 
-_SLOT_LINE = re.compile(r"^\W*([hv][1-5])\W+([A-Za-z]{5})\b\D*?(\d{1,3}(?:\.\d+)?)", re.I | re.M)
 _WORD_LINE = re.compile(r"^\W*([A-Za-z]{5})\b\D*?(\d{1,3}(?:\.\d+)?)", re.M)
 
 
+_SLOT_LABEL = re.compile(r"^\W*(?:\d+[.)]\W*)?([hv][1-5])\b\W*", re.I)   # "1. h2." too
+_WORD_CONF = re.compile(r"(?<![A-Za-z])([A-Za-z]{5})(?![A-Za-z])[^A-Za-z0-9\n]*(\d{1,3}(?:\.\d+)?)")
+
+
 def parse_candidates(text: str) -> dict[str, dict[str, float]]:
-    """"h1. APPLE 80" lines -> {slot: {WORD: confidence in (0, 1]}}; keeps the max per word."""
+    """Candidate lines -> {slot: {WORD: confidence in (0, 1]}}; keeps the max per word.
+
+    Accepts the requested "h1. APPLE 80" and the variants models drift into:
+    several answers on one line ("h1. APPLE 80, AMPLE 15"), answers on unlabelled lines
+    under a slot label ("h1:" then "- APPLE (80%)"), markdown bold, lower case. A word
+    only counts with a confidence number after it, so prose is not read as answers."""
     out: dict[str, dict[str, float]] = {}
-    for slot, word, conf in _SLOT_LINE.findall(text):
-        c = min(max(float(conf) / 100, 0.01), 1.0)
-        d = out.setdefault(slot.lower(), {})
-        d[word.upper()] = max(d.get(word.upper(), 0), c)
+    slot = None
+    for line in text.splitlines():
+        m = _SLOT_LABEL.match(line)
+        if m:
+            slot, line = m.group(1).lower(), line[m.end():]
+        if slot is None:
+            continue
+        for word, conf in _WORD_CONF.findall(line):
+            c = min(max(float(conf) / 100, 0.01), 1.0)
+            d = out.setdefault(slot, {})
+            d[word.upper()] = max(d.get(word.upper(), 0), c)
     return out
 
 
@@ -176,7 +196,8 @@ class AStarSolver:
     # --- LLM ------------------------------------------------------------------
     def propose(self, puzzle: Puzzle) -> dict[str, dict[str, float]]:
         clues = "\n".join(f"{s}. {c}" for s, c in zip(SLOTS, puzzle.clues))
-        text = self.llm.generate(CANDIDATE_PROMPT.format(k=self.cfg.k, clues=clues), n=1,
+        prompt = CANDIDATE_PROMPT.format(k=self.cfg.k, n_lines=10 * self.cfg.k, clues=clues)
+        text = self.llm.generate(prompt, n=1,
                                  temperature=self.cfg.temperature, max_tokens=self.cfg.max_tokens)[0]
         cands = parse_candidates(text)
         return {s: cands.get(s, {}) for s in SLOTS}
