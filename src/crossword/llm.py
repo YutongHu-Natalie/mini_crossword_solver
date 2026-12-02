@@ -185,15 +185,32 @@ class OpenAIChat(LLM):
         return outputs, p_tok, c_tok
 
 
+_THINK = re.compile(r"<think>.*?(</think>|$)\s*", re.S)
+
+
 class HFChat(LLM):
-    """Local transformers model (e.g. meta-llama/Llama-3.1-8B-Instruct on a Colab GPU)."""
+    """Local transformers model: a hub id (e.g. "Qwen/Qwen3-8B") or a local folder
+    (e.g. "../models/Qwen3-8B") on a GPU.
+
+    name: what to call the model in the cache key and results files. Defaults to the hub
+          id, or the folder name for a local path, so results don't depend on where the
+          weights live.
+    chat_template_kwargs: passed to the chat template. The default turns Qwen3's "thinking"
+          off: a <think> block would eat the token budget and its words could be parsed
+          as candidates. Templates that don't use the option ignore it."""
     backend = "hf"
 
-    def __init__(self, model: str, load_in_4bit: bool = False, **kw):
-        super().__init__(model, **kw)
+    def __init__(self, model: str, load_in_4bit: bool = False, name: str | None = None,
+                 chat_template_kwargs: dict | None = None, **kw):
+        path = model
+        if name is None:
+            name = Path(model).name if Path(model).is_dir() else model
+        super().__init__(name, **kw)
+        self.chat_template_kwargs = {"enable_thinking": False, **(chat_template_kwargs or {})}
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
         self.torch = torch
+        model = path
         self.tok = AutoTokenizer.from_pretrained(model)
         if self.tok.pad_token_id is None:
             self.tok.pad_token = self.tok.eos_token
@@ -214,7 +231,8 @@ class HFChat(LLM):
 
     def _generate(self, prompt, n, temperature, max_tokens):
         text = self.tok.apply_chat_template([{"role": "user", "content": prompt}],
-                                            tokenize=False, add_generation_prompt=True)
+                                            tokenize=False, add_generation_prompt=True,
+                                            **self.chat_template_kwargs)
         enc = self.tok(text, return_tensors="pt", add_special_tokens=False).to(self.hf_model.device)
         with self.torch.no_grad():
             out = self.hf_model.generate(
@@ -223,7 +241,7 @@ class HFChat(LLM):
                 num_return_sequences=n, pad_token_id=self.tok.eos_token_id)
         prompt_len = enc["input_ids"].shape[1]
         gen = out[:, prompt_len:]
-        outputs = self.tok.batch_decode(gen, skip_special_tokens=True)
+        outputs = [_THINK.sub("", o) for o in self.tok.batch_decode(gen, skip_special_tokens=True)]
         c_tok = int((gen != self.tok.pad_token_id).sum()) if self.tok.pad_token_id is not None else gen.numel()
         return outputs, prompt_len, c_tok
 
