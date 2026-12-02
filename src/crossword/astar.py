@@ -311,8 +311,11 @@ class AStarSolver:
             added = 0
             for slot, pat in todo:
                 # If nothing fits the pattern, the crossing letters are probably wrong:
-                # ask again with the clue alone ("_____").
-                for p in [pat] if pat == "_____" else [pat, "_____"]:
+                # ask again with the clue alone ("_____"). A pattern with no blanks
+                # (crossings fixed every letter) is not asked: the model would just echo it
+                # back as a "word" (seen with Qwen3-8B: UANIO, DOUGN).
+                pats = [pat, "_____"] if "_" in pat and pat != "_____" else ["_____"]
+                for p in pats:
                     if (slot, p) in asked or len(reprompts) >= self.cfg.max_reprompts:
                         continue
                     asked.add((slot, p))
