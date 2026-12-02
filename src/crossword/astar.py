@@ -20,6 +20,10 @@
    pattern its crossing words fixed (e.g. "S _ A _ E"). New candidates are added and the
    search restarts, so h is recomputed with the new candidates and stays admissible.
    This repeats until no slot is unresolved, nothing new comes back, or the budget is used.
+4. Ablations (AStarConfig.strategy / prune / reprompt; see ABLATIONS): greedy best-first,
+   uniform-cost (no heuristic), ToT-style uninformed DFS, no forward checking, and no
+   re-prompting. All use the same first LLM call, so with the cache on, the first call is
+   paid once and the variants differ only in search (and in which re-prompts they make).
 """
 from __future__ import annotations
 
@@ -79,8 +83,24 @@ def parse_pattern_candidates(text: str, pattern: str) -> dict[str, float]:
     return out
 
 
+STRATEGIES = ("astar", "greedy", "ucs", "dfs")
+
+
 @dataclass
 class AStarConfig:
+    # --- ablations (the defaults are our full method) ---
+    # strategy: "astar"  f = g + h (ours)
+    #           "greedy" greedy best-first, f = h only (ignores the cost paid so far)
+    #           "ucs"    uniform-cost search, f = g only (no heuristic): shows what h buys
+    #           "dfs"    uninformed depth-first search, as in ToT: tries the most confident
+    #                    fitting word first and returns the FIRST full grid it reaches
+    #           Greedy and DFS leave a slot unresolved only when no candidate fits it.
+    strategy: str = "astar"
+    # prune: forward checking. On: h and slot ordering only count candidates that fit the
+    # letters already placed (most-constrained slot first). Off: h uses all candidates
+    # regardless of the board and slots are filled in fixed order h1..h5, v1..v5. Placed
+    # words always agree with each other either way; that is the puzzle, not pruning.
+    prune: bool = True
     k: int = 5                    # candidates per clue in the first call
     k_reprompt: int = 5           # candidates per re-prompt
     reprompt: bool = True         # pattern-conditioned re-prompting on/off
@@ -93,6 +113,17 @@ class AStarConfig:
 
 
 UNRESOLVED = "?"   # a slot left without a word; its cells come from the crossing words
+
+# The ablations from the proposal: each changes ONE thing from the full method.
+# Usage: AStarConfig(**{**base_settings, **ABLATIONS[name]})
+ABLATIONS = {
+    "A* (ours)":              {},
+    "greedy best-first":      {"strategy": "greedy"},
+    "uniform-cost (no h)":    {"strategy": "ucs"},
+    "DFS (ToT-style)":        {"strategy": "dfs"},
+    "A*, no pruning":         {"prune": False},
+    "A*, no re-prompting":    {"reprompt": False},
+}
 
 
 def _board(assign: dict[str, str]) -> list:
@@ -113,13 +144,34 @@ def _fits(word, board, slot) -> bool:
     return all(board[c] in (None, ch) for c, ch in zip(CELLS[slot], word))
 
 
-class AStarSolver:
-    name = "astar"
+def _deeper(a, b):
+    """Of two (assignment, g) pairs, the one with more real words placed, then lower cost."""
+    key = lambda x: (-sum(w != UNRESOLVED for w in x[0].values()), x[1])
+    return a if key(a) <= key(b) else b
 
+
+def _fill_unresolved(assign: dict[str, str]) -> dict[str, str]:
+    return {s: assign.get(s, UNRESOLVED) for s in SLOTS}
+
+
+class AStarSolver:
     def __init__(self, llm: LLM, config: AStarConfig | None = None, verbose: bool = False):
         self.llm = llm
         self.cfg = config or AStarConfig()
         self.verbose = verbose
+        if self.cfg.strategy not in STRATEGIES:
+            raise ValueError(f"strategy must be one of {STRATEGIES}, got {self.cfg.strategy!r}")
+
+    @property
+    def name(self) -> str:
+        """Method name for results files: "astar" for the full method, else e.g.
+        "dfs", "astar-noprune", "greedy-noreprompt"."""
+        parts = [self.cfg.strategy]
+        if not self.cfg.prune:
+            parts.append("noprune")
+        if not self.cfg.reprompt:
+            parts.append("noreprompt")
+        return "-".join(parts)
 
     # --- LLM ------------------------------------------------------------------
     def propose(self, puzzle: Puzzle) -> dict[str, dict[str, float]]:
@@ -145,38 +197,94 @@ class AStarSolver:
         return [(w, -math.log(p)) for w, p in cands[slot].items() if _fits(w, board, slot)]
 
     def _h(self, board, assign, cands) -> float:
-        """Admissible: each unfilled slot's cheapest still-consistent option (or leaving it
-        unresolved), ignoring conflicts between unfilled slots."""
-        return sum(min([c for _, c in self._options(board, s, cands)] + [self.wild_cost])
-                   for s in SLOTS if s not in assign)
+        """Admissible: each unfilled slot's cheapest option (or leaving it unresolved),
+        ignoring conflicts between unfilled slots. With pruning, only options that still fit
+        the placed letters count (a tighter bound); without, every candidate counts."""
+        total = 0.0
+        for s in SLOTS:
+            if s in assign:
+                continue
+            costs = ([c for _, c in self._options(board, s, cands)] if self.cfg.prune
+                     else [-math.log(p) for p in cands[s].values()])
+            total += min(costs + [self.wild_cost])
+        return total
+
+    def _pick_slot(self, board, assign, cands):
+        """The slot to fill next and its fitting options, cheapest first.
+
+        With pruning: the most constrained slot (fewest fitting candidates). Without: the
+        first unfilled slot in fixed order."""
+        open_slots = [s for s in SLOTS if s not in assign]
+        if self.cfg.prune:
+            options = {s: self._options(board, s, cands) for s in open_slots}
+            slot = min(options, key=lambda s: (len(options[s]), SLOTS.index(s)))
+            opts = options[slot]
+        else:
+            slot = open_slots[0]
+            opts = self._options(board, slot, cands)
+        return slot, sorted(opts, key=lambda wc: wc[1])
+
+    def _children(self, opts):
+        """A* and UCS weigh leaving a slot unresolved against its cost, so it is always an
+        option. Greedy and DFS do not weigh costs that way (greedy would always prefer it,
+        since it places no letters and so never raises h), so for them it is only the
+        fallback when no candidate fits."""
+        if self.cfg.strategy in ("astar", "ucs") or not opts:
+            return opts + [(UNRESOLVED, self.wild_cost)]
+        return opts
+
+    def _priority(self, g: float, child, cands) -> float:
+        s = self.cfg.strategy
+        if s == "ucs":
+            return g
+        h = self._h(_board(child), child, cands)
+        return h if s == "greedy" else g + h
 
     def search(self, cands):
-        """One A* run. Returns (cheapest full assignment, nodes expanded).
+        """One search run. Returns (full assignment, nodes expanded).
 
-        Every slot gets either a candidate word or UNRESOLVED (cost = wild_cost). An
-        unresolved slot places no letters; its cells are filled by the crossing words."""
+        Every slot gets either a candidate word or UNRESOLVED. An unresolved slot places no
+        letters; its cells are filled by the crossing words. If the expansion budget runs out
+        (or DFS exhausts the tree), the deepest partial grid seen is returned with the rest
+        UNRESOLVED, so re-prompting can still help."""
+        if self.cfg.strategy == "dfs":
+            return self._dfs(cands)
         tie = itertools.count()
-        frontier = [(self._h(_board({}), {}, cands), next(tie), 0.0, {})]
-        expanded = 0
-        best = None
+        frontier = [(self._priority(0.0, {}, cands), next(tie), 0.0, {})]
+        expanded, best = 0, ({}, 0.0)
         while frontier:
-            f, _, g, assign = heapq.heappop(frontier)
+            _, _, g, assign = heapq.heappop(frontier)
             if len(assign) == 10:
                 return assign, expanded
+            best = _deeper(best, (assign, g))
             if expanded >= self.cfg.max_expansions:
-                best = best or assign
                 break
             expanded += 1
-            board = _board(assign)
-            options = {s: self._options(board, s, cands) for s in SLOTS if s not in assign}
-            slot = min(options, key=lambda s: (len(options[s]), SLOTS.index(s)))   # most constrained
-            for w, c in options[slot] + [(UNRESOLVED, self.wild_cost)]:
+            slot, opts = self._pick_slot(_board(assign), assign, cands)
+            for w, c in self._children(opts):   # never empty, so the search never dead-ends
                 child = {**assign, slot: w}
                 gc = g + c
-                heapq.heappush(frontier, (gc + self._h(_board(child), child, cands), next(tie), gc, child))
-        # expansion budget hit: fall back to the deepest state seen, rest unresolved
-        assign = {s: (best or {}).get(s, UNRESOLVED) for s in SLOTS}
-        return assign, expanded
+                heapq.heappush(frontier, (self._priority(gc, child, cands), next(tie), gc, child))
+        return _fill_unresolved(best[0]), expanded
+
+    def _dfs(self, cands):
+        """Uninformed DFS (ToT-style) on the same tree: tries each slot's most confident
+        fitting word first and returns the FIRST full grid it reaches, so it commits to
+        early choices instead of comparing whole grids by total cost. (With a slot's
+        unresolved fallback always available it never needs to backtrack; it is still a
+        DFS, it just finds a leaf at the first try.)"""
+        stack = [(0.0, {})]
+        expanded, best = 0, ({}, 0.0)
+        while stack and expanded < self.cfg.max_expansions:
+            g, assign = stack.pop()
+            if len(assign) == 10:
+                return assign, expanded
+            best = _deeper(best, (assign, g))
+            expanded += 1
+            slot, opts = self._pick_slot(_board(assign), assign, cands)
+            for w, c in reversed(self._children(opts)):   # push worst first: best is tried first
+                stack.append((g + c, {**assign, slot: w}))
+        return _fill_unresolved(best[0]), expanded
 
     # --- full solve -------------------------------------------------------------
     def solve(self, puzzle: Puzzle) -> dict:
