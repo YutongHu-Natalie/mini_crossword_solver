@@ -59,7 +59,11 @@ def main():
     p.add_argument("--n", type=int, help="only the first N puzzles of the split")
     p.add_argument("--methods", nargs="+", default=["astar"], choices=["astar", "ablations", "tot"],
                    help="astar = our method; ablations = the 5 variants; tot = ToT DFS baseline")
-    p.add_argument("--k", type=int, default=AStarConfig.k, help="candidates per clue")
+    p.add_argument("--k", type=int, default=AStarConfig.k, help="candidates per clue (first call)")
+    p.add_argument("--dictionary", action="store_true",
+                   help="+ dictionary variant: re-prompts list word-list words matching the pattern")
+    p.add_argument("--max-reprompts", type=int, default=AStarConfig.max_reprompts,
+                   help="re-prompt budget per puzzle")
     p.add_argument("--tot-time-limit", type=int, default=ToTConfig.time_limit,
                    help="ToT states per puzzle (ToT paper: 100)")
     p.add_argument("--load-in-4bit", action="store_true", help="hf: 4-bit weights (needs bitsandbytes)")
@@ -73,7 +77,7 @@ def main():
     print(f"model: {llm.model} | split: {args.split} ({len(puzzles)} puzzles)\n", flush=True)
 
     jobs = []  # (label, solver)
-    base = AStarConfig(k=args.k)
+    base = AStarConfig(k=args.k, max_reprompts=args.max_reprompts, dictionary=args.dictionary)
     if "astar" in args.methods:
         jobs.append(("A* (ours)", AStarSolver(llm, base)))
     if "ablations" in args.methods:

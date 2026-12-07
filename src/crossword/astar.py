@@ -56,9 +56,19 @@ Clues:
 {clues}
 """
 
+# Re-prompt. It lists the words already tried for this slot: without that, the model
+# mostly repeats them and the re-prompt adds nothing. It may also answer nothing: an empty
+# answer means no real word fits, which suggests the crossing letters are wrong, and that
+# is more useful than an invented word that happens to fit (seen with Qwen3-8B).
+#
+# With the "+ dictionary" variant (AStarConfig.dictionary) the prompt also lists the
+# dictionary words that match the pattern, when there are few enough: the dictionary does
+# the letter matching (which LLMs are bad at) and the LLM only judges the clue. The LLM may
+# still answer a word that is not listed (~6% of answers are not in the word list).
 PATTERN_PROMPT = """Crossword clue: {clue}
 The answer has exactly 5 letters and must match this pattern, where _ is an unknown letter: {pattern}
-List up to {k} possible answers, each with your confidence (0-100) that it is correct.
+{tried}{dictionary}List up to {k} possible answers, each with your confidence (0-100) that it is correct.
+Only real words or names that fit the clue. If no real word fits, output nothing.
 Use one line per answer, in exactly this format:
 APPLE 80
 Output only the lines.
@@ -122,14 +132,20 @@ class AStarConfig:
     # words always agree with each other either way; that is the puzzle, not pruning.
     prune: bool = True
     k: int = 5                    # candidates per clue in the first call
-    k_reprompt: int = 5           # candidates per re-prompt
+    k_reprompt: int = 10          # candidates per re-prompt (short calls, so cheap)
     reprompt: bool = True         # pattern-conditioned re-prompting on/off
-    max_reprompts: int = 10       # re-prompt calls per puzzle
+    max_reprompts: int = 20       # re-prompt calls per puzzle (Qwen3-8B used all 10 of
+                                  # the old budget on 2 of 3 dev puzzles)
     reprompts_per_round: int = 3  # re-prompts between search restarts
     unresolved_penalty: float = 0.05  # a slot may stay unresolved at cost -log(0.05) ~ 3.0
     max_expansions: int = 50_000  # per search round (no LLM calls, so this is cheap)
     temperature: float = 0.0
     max_tokens: int = 2000
+    # "+ dictionary" variant: re-prompts show the word-list words matching the pattern
+    # (data/words5.txt, built by scripts/build_wordlist.py) when at most dict_max_matches
+    # words match. Off by default: it adds a resource the LLM-only method does not have.
+    dictionary: bool = False
+    dict_max_matches: int = 50
 
 
 UNRESOLVED = "?"   # a slot left without a word; its cells come from the crossing words
@@ -191,6 +207,14 @@ class AStarSolver:
             parts.append("noprune")
         if not self.cfg.reprompt:
             parts.append("noreprompt")
+        if self.cfg.dictionary:
+            parts.append("dict")
+        # non-default budgets get their own results file, so runs never mix settings
+        d = AStarConfig()
+        if self.cfg.k != d.k:
+            parts.append(f"k{self.cfg.k}")
+        if self.cfg.reprompt and self.cfg.max_reprompts != d.max_reprompts:
+            parts.append(f"r{self.cfg.max_reprompts}")
         return "-".join(parts)
 
     # --- LLM ------------------------------------------------------------------
@@ -202,9 +226,26 @@ class AStarSolver:
         cands = parse_candidates(text)
         return {s: cands.get(s, {}) for s in SLOTS}
 
-    def propose_pattern(self, puzzle: Puzzle, slot: str, pattern: str) -> dict[str, float]:
+    def dictionary_words(self, pattern: str, tried=()) -> list[str]:
+        """Word-list words matching the pattern, minus those already tried; [] when the
+        variant is off, the pattern has no known letter, or too many words match."""
+        if not self.cfg.dictionary or "_" not in pattern or pattern == "_____":
+            return []
+        from .wordlist import match
+        words = match(pattern)
+        if len(words) > self.cfg.dict_max_matches:
+            return []
+        return [w for w in words if w not in set(tried)]
+
+    def propose_pattern(self, puzzle: Puzzle, slot: str, pattern: str,
+                        tried: list[str] = (), dict_words: list[str] = ()) -> dict[str, float]:
+        tried_line = (f"Already tried, do not repeat: {', '.join(tried)}\n" if tried else "")
+        dict_line = ("Dictionary words that match the pattern (the answer is probably one of "
+                     f"them, but it may be a word not listed): {', '.join(dict_words)}\n"
+                     if dict_words else "")
         prompt = PATTERN_PROMPT.format(clue=puzzle.clue(slot), pattern=" ".join(pattern),
-                                       k=self.cfg.k_reprompt)
+                                       k=self.cfg.k_reprompt, tried=tried_line,
+                                       dictionary=dict_line)
         text = self.llm.generate(prompt, n=1, temperature=self.cfg.temperature,
                                  max_tokens=self.cfg.max_tokens)[0]
         return parse_pattern_candidates(text, pattern)
@@ -340,11 +381,14 @@ class AStarSolver:
                     if (slot, p) in asked or len(reprompts) >= self.cfg.max_reprompts:
                         continue
                     asked.add((slot, p))
-                    new = self.propose_pattern(puzzle, slot, p)
+                    tried = sorted(cands[slot], key=lambda w: -cands[slot][w])
+                    dict_words = self.dictionary_words(p, tried)
+                    new = self.propose_pattern(puzzle, slot, p, tried, dict_words)
                     fresh = {w: q for w, q in new.items() if w not in cands[slot]}
                     cands[slot].update(fresh)
                     added += len(fresh)
-                    reprompts.append({"slot": slot, "pattern": p, "new": sorted(fresh)})
+                    reprompts.append({"slot": slot, "pattern": p, "new": sorted(fresh),
+                                      "dict_shown": len(dict_words)})
                     if self.verbose:
                         print(f"  re-prompt {slot} {' '.join(p)} -> {sorted(fresh) or 'nothing new'}")
                     if fresh:
