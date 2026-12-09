@@ -37,7 +37,7 @@ def fake_crossword_llm(miss_rate: float = 0.2, n_distract: int = 3, seed: int = 
             clue = re.search(r"Crossword clue: (.*)", prompt).group(1)
             pat = re.search(r"unknown letter: (.*)", prompt).group(1).replace(" ", "")
             gold = clue_to_answer.get(clue, "")
-            listed = re.search(r"may be a word not listed\): (.*)", prompt)
+            listed = re.search(r"Dictionary words matching the pattern: (.*)", prompt)
             listed = set(listed.group(1).replace(" ", "").split(",")) if listed else set()
             finds_gold = gold in listed or rnd.random() >= pattern_miss_rate
             words = ([gold] if gold and fits(gold, pat) and finds_gold else []) \

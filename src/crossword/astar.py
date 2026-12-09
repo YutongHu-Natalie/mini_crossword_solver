@@ -240,8 +240,13 @@ class AStarSolver:
     def propose_pattern(self, puzzle: Puzzle, slot: str, pattern: str,
                         tried: list[str] = (), dict_words: list[str] = ()) -> dict[str, float]:
         tried_line = (f"Already tried, do not repeat: {', '.join(tried)}\n" if tried else "")
-        dict_line = ("Dictionary words that match the pattern (the answer is probably one of "
-                     f"them, but it may be a word not listed): {', '.join(dict_words)}\n"
+        # Neutral wording on purpose: "the answer is probably one of them" made Qwen3-8B
+        # pick listed words that fit the letters but not the clue (ETERN for "To put into
+        # action", GIANT for "A gadget") whenever the crossing letters were wrong.
+        dict_line = (f"Dictionary words matching the pattern: {', '.join(dict_words)}\n"
+                     "These only show which real words fit the letters. Choose one only if its "
+                     "meaning fits the clue; it is fine if none does. You may also give a word "
+                     "not listed.\n"
                      if dict_words else "")
         prompt = PATTERN_PROMPT.format(clue=puzzle.clue(slot), pattern=" ".join(pattern),
                                        k=self.cfg.k_reprompt, tried=tried_line,
