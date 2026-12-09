@@ -393,9 +393,13 @@ class AStarSolver:
                     cands[slot].update(fresh)
                     added += len(fresh)
                     reprompts.append({"slot": slot, "pattern": p, "new": sorted(fresh),
+                                      "new_conf": {w: round(q, 2) for w, q in fresh.items()},
                                       "dict_shown": len(dict_words)})
                     if self.verbose:
-                        print(f"  re-prompt {slot} {' '.join(p)} -> {sorted(fresh) or 'nothing new'}")
+                        shown = ", ".join(f"{w} {q:.2f}" for w, q in sorted(fresh.items(), key=lambda x: -x[1]))
+                        print(f"  re-prompt {slot} {' '.join(p)}"
+                              f"{f' [{len(dict_words)} dictionary words listed]' if dict_words else ''}"
+                              f" -> {shown or 'nothing new'}")
                     if fresh:
                         break
             if added == 0:
