@@ -95,7 +95,7 @@ MODEL=../models/Gemma4-E4B sbatch scripts/run.sbatch --split dev --n 20
 
 ## Results and cache
 - Results: `results/<method>__<model>__<split>.jsonl`, one record per puzzle.
-  - An interrupted run resumes where it stopped.
+  - An interrupted run resumes where it stopped. Change the folder with `CROSSWORD_RESULTS` (notebook 02 uses Google Drive).
   - Non-default settings get their own file, e.g. `astar-dict`, `astar-k10`.
   - Commit these files to share results.
   - To rerun with a changed method, delete the old file first.

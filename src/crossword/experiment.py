@@ -4,18 +4,22 @@ Results go to results/<method>__<model>__<split>[__<tag>].jsonl, one JSON record
 puzzle, appended as each puzzle finishes. Re-running skips puzzles already in the file,
 so a crashed or interrupted Colab run resumes where it stopped. Commit these files: they
 are how teammates share results without re-running (and re-paying for) experiments.
+Set the CROSSWORD_RESULTS env var (before importing crossword) to save them elsewhere,
+e.g. a Google Drive folder so they survive Colab runtime resets.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 from pathlib import Path
 
 from .data import REPO_ROOT, Puzzle, load_puzzles
 from .llm import PRICES_PER_M
 from .metrics import aggregate, score_board, select_output
 
-RESULTS_DIR = REPO_ROOT / "results"
+RESULTS_DIR = Path(os.environ.get("CROSSWORD_RESULTS", REPO_ROOT / "results"))
 TOT_LOG_DIR = REPO_ROOT / "data" / "tot_logs"
 
 
@@ -40,7 +44,9 @@ def run(solver, puzzles: list[Puzzle], path: Path | str, keep_states: bool = Tru
     todo = [p for p in puzzles if p.idx not in done]
     print(f"{len(done)} puzzles already in {path.name}; running {len(todo)}")
     for i, p in enumerate(todo, 1):
+        t0 = time.time()
         rec = solver.solve(p)
+        rec["seconds"] = round(time.time() - t0, 1)   # wall time (cache hits are near-free)
         if not keep_states:
             rec.pop("states", None)
         with path.open("a") as f:
@@ -48,7 +54,7 @@ def run(solver, puzzles: list[Puzzle], path: Path | str, keep_states: bool = Tru
         s, u = rec["scores"], rec["usage"]
         print(f"[{i}/{len(todo)}] puzzle {p.idx:3d}  word={s['word']:.1f} letter={s['letter']:.2f} "
               f"game={int(s['game'])}  nodes={rec['nodes']}  calls={u['calls']}  "
-              f"tokens={u['prompt_tokens'] + u['completion_tokens']}")
+              f"tokens={u['prompt_tokens'] + u['completion_tokens']}  {rec['seconds']:.0f}s")
     return load_results(path)
 
 
