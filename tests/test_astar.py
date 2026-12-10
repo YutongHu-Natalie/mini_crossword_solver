@@ -88,6 +88,31 @@ def test_plain_astar_has_no_conflict_reprompts():
     assert not any(r["conflict"] for r in rec["reprompts"])
 
 
+def scripted_14b_spam():
+    """Like the real Qwen3-14B dictionary run: given a letter pattern it fills in the blanks
+    with letters (A Z _ V O -> AZEVO, AZOVO, ...) and never finds the archaic answers."""
+    def fn(prompt, n):
+        if not prompt.startswith("Crossword clue:"):
+            return [FIRST_CALL + "\nh3. DISCH 70\nh3. REMOV 70"] * n
+        pat = re.search(r"unknown letter: (.*)", prompt).group(1).replace(" ", "")
+        if pat == "_____":
+            return ["GROUN 70\nNIBBL 40"] * n
+        spam = ["".join(ch if ch != "_" else v for ch in pat) for v in "EOUI"]
+        return ["\n".join(f"{w} {30 - 5 * i}" for i, w in enumerate(spam))] * n
+    return ScriptedLLM(fn)
+
+
+def test_dictionary_variant_drops_invented_words():
+    rec = AStarSolver(scripted_14b_spam(), AStarConfig(dictionary=True)).solve(PUZZLE)
+    placed = [w for w in rec["assignment"].values() if w != UNRESOLVED]
+    assert all(is_word(w) for w in placed), placed
+    assert nonsense_slots(rec["assignment"]) == []
+    assert any(r["dropped_nonwords"] for r in rec["reprompts"])
+    # first-call non-words are kept but at a tenth of their confidence
+    cands = AStarSolver(scripted_14b_spam(), AStarConfig(dictionary=True)).propose(PUZZLE)
+    assert abs(cands["h3"]["DISCH"] - 0.07) < 1e-9 and cands["h3"]["EJECT"] == 1.0
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_"):

@@ -158,6 +158,14 @@ class AStarConfig:
     # method does not have.
     dictionary: bool = False
     dict_max_matches: int = 50
+    # + dictionary: words not in the word list. Re-prompt answers that are not listed are
+    # dropped: given a letter pattern, Qwen3-14B filled in letters (A Z _ V O -> AZEVO,
+    # AZOVO, AZUVO...; G I Z _ _ -> GIZET, GIZEN) and four such non-words ended up in the
+    # grid. First-call candidates not listed keep nonword_factor x their confidence, so a
+    # confident out-of-list answer (~6% of gold) can still win but truncations like DISCH
+    # or REMOV rarely do. Cost: answers missing from the list (~6%) are dropped or
+    # discounted too (fake model, which never invents words: 100% -> 91% word accuracy).
+    nonword_factor: float = 0.1
 
 
 UNRESOLVED = "?"   # a slot left without a word; its cells come from the crossing words
@@ -236,7 +244,12 @@ class AStarSolver:
         text = self.llm.generate(prompt, n=1,
                                  temperature=self.cfg.temperature, max_tokens=self.cfg.max_tokens)[0]
         cands = parse_candidates(text)
-        return {s: cands.get(s, {}) for s in SLOTS}
+        cands = {s: cands.get(s, {}) for s in SLOTS}
+        if self.cfg.dictionary:
+            from .wordlist import is_word
+            cands = {s: {w: (q if is_word(w) else q * self.cfg.nonword_factor) for w, q in d.items()}
+                     for s, d in cands.items()}
+        return cands
 
     def dictionary_words(self, pattern: str, tried=()) -> list[str]:
         """Word-list words matching the pattern, minus those already tried; [] when the
@@ -403,7 +416,7 @@ class AStarSolver:
 
         Plain A* skips this: without the word list nothing tells which crossing word is
         wrong, and on a fake-model dev check (20 puzzles) it added confident wrong words
-        that fit the board: word accuracy 90.5% -> 85.5% (with the dictionary 94.5% -> 100%)."""
+        that fit the board: word accuracy 90.5% -> 85.5%."""
         jobs = []
         for s in stuck:
             crossing = sorted((c for c in CROSSING[s] if goal[c] != UNRESOLVED),
@@ -473,18 +486,25 @@ class AStarSolver:
                     tried = sorted(cands[slot], key=lambda w: -cands[slot][w])
                     dict_words = self.dictionary_words(p, tried)
                     new = self.propose_pattern(puzzle, slot, p, tried, dict_words)
+                    dropped = []
+                    if self.cfg.dictionary:   # see AStarConfig.nonword_factor
+                        from .wordlist import is_word
+                        dropped = sorted(w for w in new if not is_word(w))
+                        new = {w: q for w, q in new.items() if is_word(w)}
                     fresh = {w: q for w, q in new.items() if w not in cands[slot]}
                     cands[slot].update(fresh)
                     reprompts.append({"slot": slot, "pattern": p, "new": sorted(fresh),
                                       "new_conf": {w: round(q, 2) for w, q in fresh.items()},
                                       "dict_shown": len(dict_words),
+                                      "dropped_nonwords": dropped,
                                       "conflict": conflict})
                     if self.verbose:
                         shown = ", ".join(f"{w} {q:.2f}" for w, q in sorted(fresh.items(), key=lambda x: -x[1]))
                         print(f"  re-prompt {slot} {' '.join(p)}"
                               f"{self._conflict_note(goal, slot, conflict)}"
                               f"{f' [{len(dict_words)} dictionary words listed]' if dict_words else ''}"
-                              f" -> {shown or 'nothing new'}")
+                              f" -> {shown or 'nothing new'}"
+                              f"{f' (dropped {len(dropped)} non-words)' if dropped else ''}")
                     if fresh:
                         break
             # No break when nothing new came back: the next round finds the same grid, and
