@@ -13,6 +13,7 @@ The LLM proposes candidate answers for each clue, and classical **A\* search** f
    - A slot with no fitting candidate may be left unresolved at a fixed cost.
 3. **Re-prompt.** For each unresolved slot, ask the LLM again with the clue plus the letter pattern from its crossing words (e.g. `A _ E N _`). The prompt lists the words already tried, and the model may answer nothing. If the pattern gives nothing new, ask with the clue alone. Then search again with the new candidates. The budget is 20 re-prompts per puzzle.
 4. **+ dictionary (optional variant).** If at most 50 words in `data/words5.txt` match the pattern, the re-prompt lists them. The LLM then only picks the word that fits the clue.
+   The search also rejects grids where an unresolved slot's letters, all fixed by crossing words, are not a real word. If an unresolved slot is stuck, its crossing words are re-asked, and the slot is re-asked without each crossing letter in turn.
 
 Code: [`src/crossword/astar.py`](src/crossword/astar.py).
 
@@ -81,6 +82,8 @@ python scripts/run.py --model ../models/Qwen3-8B --split dev --n 20 --methods as
 python scripts/run.py --model ../models/Qwen3-8B --split dev --n 20 --dictionary
 python scripts/run.py --model ../models/Qwen3-8B --split test --methods astar ablations tot
 ```
+Tests: `python tests/test_astar.py` (or `pytest`).
+
 Options: `--k`, `--max-reprompts`, `--dictionary`, `--tot-time-limit`, `--load-in-4bit`. `--model` takes a Hugging Face id or a local folder. See `--help`.
 
 **SLURM** (CPU job; pass the same options):
